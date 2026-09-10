@@ -64,12 +64,12 @@ export async function verifyCaptcha(token, ip) {
 
 export async function enforceRegistrationLimits(req) {
   const { ip } = resolveRegistrationContext(req);
-  const fingerprint = String(req.headers["x-device-fingerprint"] || "").slice(0, 128);
   if (await RegistrationIpBlock.findOne({ where: { ip } })) return { allowed: false, reason: "Este endereço de rede está bloqueado." };
+  // Shared mobile/Wi-Fi networks and similar iPhones must not block real customers.
   const since = new Date(Date.now() - 60 * 60 * 1000);
   const ipCount = await RegistrationSecurityEvent.count({ where: { ip, eventType: "registration_created", createdAt: { [Op.gte]: since } } });
-  const fingerprintCount = fingerprint ? await RegistrationSecurityEvent.count({ where: { deviceFingerprint: fingerprint, eventType: "registration_created", createdAt: { [Op.gte]: since } } }) : 0;
-  if (ipCount >= Number(process.env.REGISTRATION_LIMIT_PER_IP || 3) || fingerprintCount >= Number(process.env.REGISTRATION_LIMIT_PER_DEVICE || 2)) return { allowed: false, reason: "Limite de cadastros atingido. Tente novamente mais tarde." };
+  const emergencyIpLimit = Math.max(100, Number(process.env.REGISTRATION_LIMIT_PER_IP) || 0);
+  if (ipCount >= emergencyIpLimit) return { allowed: false, reason: "Muitas tentativas foram detectadas nesta rede. Fale com o suporte do ViaPet para continuar." };
   return { allowed: true };
 }
 
@@ -109,8 +109,9 @@ async function sendEmailCode(user, code) {
 
 async function sendPhoneCode(user, code) {
   const message = `ViaPet: seu código de confirmação é ${code}. Expira em 10 minutos. Não compartilhe.`;
-  if (process.env.WHATSAPP_PHONE_NUMBER_ID && process.env.WHATSAPP_ACCESS_TOKEN) {
-    const response = await fetch(`https://graph.facebook.com/v22.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`, { method: "POST", headers: { Authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`, "Content-Type": "application/json" }, body: JSON.stringify({ messaging_product: "whatsapp", to: user.phone, type: "text", text: { body: message } }) });
+  const whatsappToken = process.env.WHATSAPP_ACCESS_TOKEN || process.env.WHATSAPP_TOKEN;
+  if (process.env.WHATSAPP_PHONE_NUMBER_ID && whatsappToken) {
+    const response = await fetch(`https://graph.facebook.com/v22.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`, { method: "POST", headers: { Authorization: `Bearer ${whatsappToken}`, "Content-Type": "application/json" }, body: JSON.stringify({ messaging_product: "whatsapp", to: user.phone, type: "text", text: { body: message } }) });
     if (!response.ok) throw new Error("Falha ao enviar confirmação pelo WhatsApp"); return;
   }
   if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM_NUMBER) {
