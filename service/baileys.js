@@ -286,6 +286,7 @@ class BaileysService {
       if (this._connectTimeout) { clearTimeout(this._connectTimeout); this._connectTimeout = null; }
       this.qrCode = await qrcode.toDataURL(qr);
       this.connectionStatus = "scanning";
+      this.lastError = null;
       this.retryCount = 0;
       console.log(`[Baileys] QR code generated for user ${this.userId}`);
       await this.updateSettingsInDb();
@@ -363,6 +364,7 @@ class BaileysService {
       if (this._connectTimeout) { clearTimeout(this._connectTimeout); this._connectTimeout = null; }
       this.connectionStatus = "connected";
       this.qrCode = null;
+      this.lastError = null;
       this.retryCount = 0;
       const phoneNumber = this.sock.user?.id?.replace(/:.*@.*/, "");
       const displayName = this.sock.user?.name || this.sock.user?.verifiedName || null;
@@ -1012,6 +1014,7 @@ class BaileysService {
       }
       this.connectionStatus = "disconnected";
       this.qrCode = null;
+      this.lastError = null;
       this.retryCount = 0;
       this.isInitializing = false;
       await this.clearAuthStateInDb();
@@ -1034,12 +1037,13 @@ class BaileysService {
       }
       this.connectionStatus = "disconnected";
       this.qrCode = null;
+      this.lastError = null;
       this.retryCount = 0;
       this.isInitializing = false;
       this.messageTimestamps = [];
       this.errorPatterns = [];
       await this.clearAuthStateInDb();
-      await this.updateSettingsInDb();
+      await this.updateSettingsInDb({ lastError: null });
       return { success: true };
     } catch (error) {
       console.error("[Baileys] Error resetting:", error);

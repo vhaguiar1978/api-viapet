@@ -6,7 +6,7 @@ import Settings from "../models/Settings.js";
 
 const router = express.Router();
 const OAUTH_SCOPE =
-  "whatsapp_business_management,whatsapp_business_messaging";
+  "business_management,whatsapp_business_management,whatsapp_business_messaging";
 
 function getJwtSecret() {
   return readFirstValidEnv([
@@ -222,9 +222,10 @@ function oauthResultPage(status, extra = {}) {
 
 router.get("/crm-whatsapp/oauth/url", authenticate, (req, res) => {
   const metaAppId = getMetaAppId();
+  const metaAppSecret = getMetaAppSecret();
   const callbackUri = getCallbackUri();
 
-  if (!metaAppId) {
+  if (!metaAppId || !metaAppSecret) {
     return res.status(200).json({
       oauthAvailable: false,
       message:
@@ -248,6 +249,7 @@ router.get("/crm-whatsapp/oauth/url", authenticate, (req, res) => {
   });
 
   return res.json({
+    oauthAvailable: true,
     url: `https://www.facebook.com/dialog/oauth?${params.toString()}`,
   });
 });

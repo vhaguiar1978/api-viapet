@@ -83,6 +83,28 @@ function buildBaileysConnectPayload(status = {}) {
   };
 }
 
+async function waitForConnectionResult(service, timeoutMs = 8000) {
+  const startedAt = Date.now();
+  let status = await service.getStatus();
+
+  while (
+    status.status === "connecting" &&
+    !status.qrCode &&
+    Date.now() - startedAt < timeoutMs
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    status = await service.getStatus();
+  }
+
+  return status;
+}
+
+function isFreshPersistedQr(baileys = {}) {
+  if (!baileys.qrCode || !baileys.lastQrGeneratedAt) return false;
+  const generatedAt = new Date(baileys.lastQrGeneratedAt).getTime();
+  return Number.isFinite(generatedAt) && Date.now() - generatedAt < 60000;
+}
+
 // Initialize Baileys connection and get QR code
 router.post("/crm-baileys/connect", authenticate, async (req, res) => {
   try {
@@ -98,7 +120,7 @@ router.post("/crm-baileys/connect", authenticate, async (req, res) => {
 
     // Initialize connection (returns quickly, QR arrives async via events)
     await baileysService.initialize();
-    let status = await baileysService.getStatus();
+    let status = await waitForConnectionResult(baileysService);
     let payload = buildBaileysConnectPayload(status);
 
     // Auto-recuperação: quando vier erro genérico, limpa sessão e tenta uma vez de novo
@@ -119,7 +141,7 @@ router.post("/crm-baileys/connect", authenticate, async (req, res) => {
           const freshService = BaileysService.getInstance(userId, establishment);
           freshService.setHourlyLimit(hourlyLimit);
           await freshService.initialize();
-          status = await freshService.getStatus();
+          status = await waitForConnectionResult(freshService);
           payload = buildBaileysConnectPayload(status);
         } catch (recoverError) {
           console.warn("Baileys auto-recovery failed:", recoverError?.message || recoverError);
@@ -153,11 +175,22 @@ router.get("/crm-baileys/status", authenticate, async (req, res) => {
     const dbBaileys = settings?.whatsappConnection?.baileys || {};
 
     // Prefer in-memory QR, fall back to DB
-    const qrCode = status.qrCode || dbBaileys.qrCode || null;
+    const persistedQr = isFreshPersistedQr(dbBaileys) ? dbBaileys.qrCode : null;
+    const qrCode = status.qrCode || persistedQr || null;
     // Prefer in-memory status, but if memory says "disconnected" and DB says something else, use DB
-    const connectionStatus = (status.status !== "disconnected")
-      ? status.status
-      : (dbBaileys.connectionStatus || "disconnected");
+    let connectionStatus = status.status;
+    if (status.status === "disconnected" && persistedQr) {
+      connectionStatus = "scanning";
+    } else if (
+      status.status === "disconnected" &&
+      dbBaileys.connectionStatus === "connected" &&
+      dbBaileys.authState?.creds
+    ) {
+      connectionStatus = "connecting";
+      void baileysService.initialize().catch((error) => {
+        console.error("Baileys session recovery failed:", error?.message || error);
+      });
+    }
 
     res.json({
       success: true,
