@@ -11,7 +11,10 @@ import PaymentMethodFee, {
 } from "../models/PaymentMethodFee.js";
 import Products from "../models/Products.js";
 import Services from "../models/Services.js";
-import { Op } from "sequelize";
+import Receivable from "../models/Receivable.js";
+import { Op, QueryTypes } from "sequelize";
+import sequelize from "../database/config.js";
+import { calculateChargeTruth } from "./financialTruth.js";
 
 const toNumber = (value) => Number.parseFloat(value || 0) || 0;
 
@@ -51,7 +54,7 @@ const getLatestAppointmentPaymentFinanceId = (payments = []) =>
       return currentTimestamp >= latestTimestamp ? currentPayment : latestPayment;
     }, null)?.financeId || null;
 
-const dedupeSharedPackagePayments = (payments = []) => {
+export const dedupeSharedPackagePayments = (payments = []) => {
   const normalizedPayments = Array.isArray(payments) ? payments : [];
   const seen = new Set();
 
@@ -75,6 +78,47 @@ const dedupeSharedPackagePayments = (payments = []) => {
     seen.add(fingerprint);
     return true;
   });
+};
+
+export const calculateAppointmentOutstandingSummary = async (appointment) => {
+  if (!appointment?.id || !appointment?.usersId) {
+    throw new Error("Agendamento inválido para cálculo financeiro");
+  }
+
+  const packageGroupId = String(appointment.packageGroupId || "").trim();
+  let chargeAppointment = appointment;
+  let relevantAppointmentIds = [appointment.id];
+
+  if (packageGroupId) {
+    const occurrences = await Appointment.findAll({
+      where: { usersId: appointment.usersId, packageGroupId },
+      attributes: ["id", "usersId", "customerId", "petId", "serviceId", "secondaryServiceId", "tertiaryServiceId", "date", "time", "package", "packageNumber", "packageMax", "packageGroupId"],
+      order: [["packageNumber", "ASC"], ["date", "ASC"], ["time", "ASC"], ["createdAt", "ASC"]],
+    });
+    if (occurrences.length) {
+      chargeAppointment = occurrences.find((row) => Number(row.packageNumber || 0) === 1) || occurrences[0];
+      relevantAppointmentIds = occurrences.map((row) => row.id);
+    }
+  }
+
+  const [items, payments] = await Promise.all([
+    AppointmentItem.findAll({
+      where: { usersId: appointment.usersId, appointmentId: chargeAppointment.id },
+      order: [["createdAt", "ASC"]],
+    }),
+    AppointmentPayment.findAll({
+      where: { usersId: appointment.usersId, appointmentId: { [Op.in]: relevantAppointmentIds } },
+      order: [["dueDate", "ASC"], ["createdAt", "ASC"]],
+    }),
+  ]);
+
+  const effectivePayments = packageGroupId ? dedupeSharedPackagePayments(payments) : payments;
+  return {
+    summary: await calculateAppointmentSummary(chargeAppointment, items, effectivePayments),
+    chargeAppointment,
+    relevantAppointmentIds,
+    payments: effectivePayments,
+  };
 };
 
 export const calculateMachineFeeBreakdown = (grossAmount, feePercentage = 0) => {
@@ -554,16 +598,9 @@ export const calculateAppointmentSummary = async (appointment, items, payments) 
         sum + toNumber(payment.netAmount || payment.grossAmount || payment.amount),
       0,
     );
-  const balance = Math.max(total - paid, 0);
-
-  let financialStatus = "sem_cobranca";
-  if (total > 0 && paid === 0 && balance > 0) {
-    financialStatus = "pendente";
-  } else if (paid > 0 && balance > 0) {
-    financialStatus = "parcial";
-  } else if (total > 0 && balance === 0) {
-    financialStatus = "pago";
-  }
+  const chargeTruth = calculateChargeTruth({ total, payments });
+  const balance = chargeTruth.openAmount;
+  const financialStatus = chargeTruth.status;
 
   return {
     itemCount,
@@ -591,64 +628,75 @@ const syncAppointmentFinanceUnlocked = async (appointmentId) => {
   const isPackageAppointment =
     Boolean(String(appointment.packageGroupId || "").trim()) ||
     (Boolean(appointment.package) && Number(appointment.packageMax || 0) > 1);
+  const packageNumber = Number(appointment.packageNumber || 0) || 0;
+  let isPrimaryPackageOccurrence = !isPackageAppointment || packageNumber === 1;
+  if (isPackageAppointment && packageNumber <= 0 && appointment.packageGroupId) {
+    const firstPackageOccurrence = await Appointment.findOne({
+      where: {
+        usersId: appointment.usersId,
+        packageGroupId: appointment.packageGroupId,
+      },
+      attributes: ["id"],
+      order: [["date", "ASC"], ["time", "ASC"], ["createdAt", "ASC"]],
+    });
+    isPrimaryPackageOccurrence = String(firstPackageOccurrence?.id || "") === String(appointment.id);
+  }
 
   const currentLinkedFinance = appointment.financeId
-    ? await Finance.findByPk(appointment.financeId)
+    ? await Finance.findOne({
+        where: { id: appointment.financeId, usersId: appointment.usersId },
+      })
     : null;
 
   const [items, loadedPayments, customer] = await Promise.all([
     AppointmentItem.findAll({
-      where: { appointmentId },
+      where: { appointmentId, usersId: appointment.usersId },
       order: [["createdAt", "ASC"]],
     }),
     AppointmentPayment.findAll({
-      where: { appointmentId },
+      where: { appointmentId, usersId: appointment.usersId },
       order: [["dueDate", "ASC"], ["createdAt", "ASC"]],
     }),
-    Custumers.findByPk(appointment.customerId),
+    Custumers.findOne({
+      where: { id: appointment.customerId, usersId: appointment.usersId },
+    }),
   ]);
-  let payments = loadedPayments;
-  const seenPaymentSignatures = new Set();
-  const duplicatePayments = [];
-  payments = payments.filter((payment) => {
-    const signature = [
-      String(payment.dueDate || "").slice(0, 10),
-      String(payment.paymentMethod || "").trim().toLowerCase(),
-      Number(payment.grossAmount || payment.amount || 0).toFixed(2),
-      String(payment.details || "").trim().toLowerCase(),
-      normalizeStatus(payment.status),
-    ].join("|");
+  const payments = loadedPayments;
 
-    if (seenPaymentSignatures.has(signature)) {
-      duplicatePayments.push(payment);
-      return false;
-    }
+  const packageFinancialContext = isPackageAppointment && appointment.packageGroupId
+    ? await calculateAppointmentOutstandingSummary(appointment)
+    : null;
+  const summary = packageFinancialContext?.summary || await calculateAppointmentSummary(appointment, items, payments);
+  const confirmedPayments = (packageFinancialContext?.payments || payments)
+    .filter((payment) => normalizeStatus(payment.status) === "pago")
+    .sort((a, b) => toTimestamp(b.paidAt || b.updatedAt) - toTimestamp(a.paidAt || a.updatedAt));
+  const latestConfirmedPayment = confirmedPayments[0] || null;
+  const projectionStatus = {
+    pago: "paid",
+    parcial: "partial",
+    pendente: "pending",
+    sem_cobranca: "no_charge",
+  }[summary.financialStatus] || "pending";
 
-    seenPaymentSignatures.add(signature);
-    return true;
+  // `appointment_payments` + itens são a fonte; Appointment e Receivable são
+  // projeções para agenda/CRM/IA e nunca decidem se há dívida.
+  await appointment.update({
+    paymentStatus: projectionStatus,
+    paymentAmount: summary.paid,
+    paidAt: projectionStatus === "paid" ? latestConfirmedPayment?.paidAt || new Date() : null,
+    paymentMethod: latestConfirmedPayment?.paymentMethod || appointment.paymentMethod || null,
   });
-
-  if (duplicatePayments.length) {
-    const duplicateFinanceIds = duplicatePayments.map((payment) => payment.financeId).filter(Boolean);
-    const duplicateReferences = duplicatePayments.map((payment) => `appointment_payment:${payment.id}`);
-    await Finance.destroy({
-      where: {
-        usersId: appointment.usersId,
-        [Op.or]: [
-          duplicateFinanceIds.length ? { id: { [Op.in]: duplicateFinanceIds } } : null,
-          { reference: { [Op.in]: duplicateReferences } },
-        ].filter(Boolean),
-      },
-    });
-    await AppointmentPayment.destroy({
-      where: {
-        usersId: appointment.usersId,
-        id: { [Op.in]: duplicatePayments.map((payment) => payment.id) },
-      },
-    });
-  }
-
-  const summary = await calculateAppointmentSummary(appointment, items, payments);
+  const receivableWhere = appointment.receivableId
+    ? { id: appointment.receivableId, usersId: appointment.usersId }
+    : { appointmentId: appointment.id, usersId: appointment.usersId };
+  await Receivable.update(
+    {
+      status: projectionStatus === "paid" ? "paid" : projectionStatus === "partial" ? "partial" : "open",
+      paidAt: projectionStatus === "paid" ? latestConfirmedPayment?.paidAt || new Date() : null,
+      paymentMethod: latestConfirmedPayment?.paymentMethod || null,
+    },
+    { where: receivableWhere },
+  );
   const customerName = customer?.name || "Cliente não identificado";
   const appointmentDate = appointment.date
     ? new Date(`${appointment.date}T12:00:00`)
@@ -681,7 +729,9 @@ const syncAppointmentFinanceUnlocked = async (appointmentId) => {
     };
 
     let financeRecord = payment.financeId
-      ? await Finance.findByPk(payment.financeId)
+      ? await Finance.findOne({
+          where: { id: payment.financeId, usersId: appointment.usersId },
+        })
       : await Finance.findOne({
           where: {
             reference: `appointment_payment:${payment.id}`,
@@ -702,11 +752,16 @@ const syncAppointmentFinanceUnlocked = async (appointmentId) => {
   );
 
   for (const payment of canceledPayments) {
-    const financeRecord = await Finance.findByPk(payment.financeId);
+    const financeRecord = await Finance.findOne({
+      where: { id: payment.financeId, usersId: appointment.usersId },
+    });
     if (financeRecord) {
       await financeRecord.update({
         status: "cancelado",
         amount: 0,
+        grossAmount: 0,
+        feeAmount: 0,
+        netAmount: 0,
       });
     }
   }
@@ -745,6 +800,33 @@ const syncAppointmentFinanceUnlocked = async (appointmentId) => {
         usersId: appointment.usersId,
       },
     });
+  }
+
+  // A comanda de um pacotinho representa o valor total do grupo e o frontend
+  // contabiliza financeiramente apenas a primeira ocorrencia. Criar um saldo
+  // em cada data seguinte fazia um pacote pago reaparecer como divida varias
+  // vezes. Ocorrencias secundarias podem exibir o pagamento compartilhado,
+  // mas nunca geram outro appointment_balance.
+  if (isPackageAppointment && !isPrimaryPackageOccurrence) {
+    if (existingBalanceFinance) {
+      await existingBalanceFinance.destroy();
+    }
+    const freeAppointmentFinance = await Finance.findOne({
+      where: {
+        reference: `appointment_free:${appointment.id}`,
+        usersId: appointment.usersId,
+      },
+    });
+    if (freeAppointmentFinance) {
+      await freeAppointmentFinance.destroy();
+    }
+    const latestPaymentFinanceId = getLatestAppointmentPaymentFinanceId(payments);
+    await appointment.update({ financeId: latestPaymentFinanceId || null });
+    const primaryAppointmentId = packageFinancialContext?.chargeAppointment?.id;
+    if (primaryAppointmentId && String(primaryAppointmentId) !== String(appointment.id)) {
+      await syncAppointmentFinance(primaryAppointmentId);
+    }
+    return summary;
   }
 
   if (summary.balance > 0) {
@@ -820,7 +902,9 @@ const syncAppointmentFinanceUnlocked = async (appointmentId) => {
       }
 
       if (appointment.financeId) {
-        const linkedFinance = await Finance.findByPk(appointment.financeId);
+        const linkedFinance = await Finance.findOne({
+          where: { id: appointment.financeId, usersId: appointment.usersId },
+        });
         if (linkedFinance) {
           await linkedFinance.destroy();
         }
@@ -837,7 +921,24 @@ export const syncAppointmentFinance = async (appointmentId) => {
   const previousSync = _appointmentFinanceSyncLocks.get(lockKey) || Promise.resolve();
   const currentSync = previousSync
     .catch(() => null)
-    .then(() => syncAppointmentFinanceUnlocked(appointmentId));
+    .then(async () => {
+      if (sequelize.getDialect() !== "postgres") {
+        return syncAppointmentFinanceUnlocked(appointmentId);
+      }
+
+      // O transaction-scoped advisory lock serializa esta projeção também entre
+      // processos/instâncias. A transação mantém a mesma conexão até o fim do
+      // cálculo, mesmo que as queries da projeção usem o pool normalmente.
+      const lockName = `appointment-finance:${lockKey}`;
+      return sequelize.transaction(async (transaction) => {
+        await sequelize.query("SELECT pg_advisory_xact_lock(hashtextextended(:lockName, 0))", {
+          replacements: { lockName },
+          type: QueryTypes.SELECT,
+          transaction,
+        });
+        return await syncAppointmentFinanceUnlocked(appointmentId);
+      });
+    });
 
   _appointmentFinanceSyncLocks.set(lockKey, currentSync);
 

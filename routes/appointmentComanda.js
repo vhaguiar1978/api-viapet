@@ -1,4 +1,5 @@
 import express from "express";
+import { Op } from "sequelize";
 import auth from "../middlewares/auth.js";
 import Appointment from "../models/Appointment.js";
 import AppointmentItem from "../models/AppointmentItem.js";
@@ -33,9 +34,6 @@ async function adjustProductStock({ productId, usersId, delta }) {
 const router = express.Router();
 
 const toNumber = (value) => Number.parseFloat(value || 0) || 0;
-const normalizePaymentSignatureText = (value) =>
-  String(value || "").trim().toLowerCase();
-
 const getAppointmentOr404 = async (appointmentId, usersId) => {
   return Appointment.findOne({
     where: {
@@ -112,6 +110,7 @@ router.post("/appointments/:id/items", auth, async (req, res) => {
       unitPrice,
       discount = 0,
       observation,
+      replaceExisting = false,
     } = req.body;
 
     if (!["service", "product", "manual"].includes(type)) {
@@ -187,7 +186,23 @@ router.post("/appointments/:id/items", auth, async (req, res) => {
       });
     }
 
-    const item = await AppointmentItem.create({
+    // Salvamentos completos da agenda reenviam a comanda. Quando a exclusao
+    // anterior falhava ou a requisicao era repetida, o POST criava outra linha
+    // identica e inflava automaticamente servicos e total. Nesse fluxo,
+    // reutiliza a linha do mesmo servico em vez de criar uma copia.
+    const existingItem = replaceExisting && type === "service" && resolvedServiceId
+      ? await AppointmentItem.findOne({
+          where: {
+            appointmentId: appointment.id,
+            usersId: req.user.establishment,
+            type: "service",
+            serviceId: resolvedServiceId,
+          },
+          order: [["createdAt", "ASC"]],
+        })
+      : null;
+
+    const itemPayload = {
       appointmentId: appointment.id,
       usersId: req.user.establishment,
       type,
@@ -200,7 +215,22 @@ router.post("/appointments/:id/items", auth, async (req, res) => {
       total,
       observation: observation || null,
       createdBy: req.user.id,
-    });
+    };
+    const item = existingItem
+      ? await existingItem.update(itemPayload)
+      : await AppointmentItem.create(itemPayload);
+
+    if (existingItem) {
+      await AppointmentItem.destroy({
+        where: {
+          appointmentId: appointment.id,
+          usersId: req.user.establishment,
+          type: "service",
+          serviceId: resolvedServiceId,
+          id: { [Op.ne]: existingItem.id },
+        },
+      });
+    }
 
     if (type === "product") {
       await adjustProductStock({
@@ -412,7 +442,18 @@ router.post("/appointments/:id/payments", auth, async (req, res) => {
       feePercentage = 0,
       status = "pendente",
       paidAt,
+      idempotencyKey: bodyIdempotencyKey,
     } = req.body;
+    const idempotencyKey = String(
+      req.get("Idempotency-Key") || bodyIdempotencyKey || "",
+    ).trim() || null;
+
+    if (idempotencyKey && idempotencyKey.length > 160) {
+      return res.status(400).json({
+        message: "Chave de idempotencia invalida",
+        error: "A chave deve possuir no maximo 160 caracteres.",
+      });
+    }
 
     if (!dueDate || !paymentMethod || amount == null || amount === "") {
       return res.status(400).json({
@@ -455,36 +496,7 @@ router.post("/appointments/:id/payments", auth, async (req, res) => {
       };
     }
 
-    const existingPayments = await AppointmentPayment.findAll({
-      where: {
-        appointmentId: appointment.id,
-        usersId: req.user.establishment,
-        dueDate,
-        paymentMethod,
-        status,
-      },
-    });
-    const duplicatePayment = existingPayments.find((candidate) => {
-      const sameAmount =
-        Math.abs(toNumber(candidate.grossAmount || candidate.amount) - breakdown.grossAmount) <= 0.009;
-      const sameDetails =
-        normalizePaymentSignatureText(candidate.details) === normalizePaymentSignatureText(details);
-      return sameAmount && sameDetails;
-    });
-
-    if (duplicatePayment) {
-      const summary = await syncAppointmentFinance(appointment.id);
-      return res.status(200).json({
-        message: "Pagamento duplicado ignorado; baixa ja estava registrada",
-        data: {
-          payment: duplicatePayment,
-          duplicate: true,
-          summary,
-        },
-      });
-    }
-
-    const payment = await AppointmentPayment.create({
+    const paymentPayload = {
       appointmentId: appointment.id,
       usersId: req.user.establishment,
       dueDate,
@@ -498,7 +510,31 @@ router.post("/appointments/:id/payments", auth, async (req, res) => {
       status,
       paidAt: status === "pago" ? paidAt || new Date() : null,
       createdBy: req.user.id,
-    });
+      idempotencyKey,
+    };
+    let payment;
+    let created = true;
+    if (idempotencyKey) {
+      [payment, created] = await AppointmentPayment.findOrCreate({
+        where: { usersId: req.user.establishment, idempotencyKey },
+        defaults: paymentPayload,
+      });
+    } else {
+      payment = await AppointmentPayment.create(paymentPayload);
+    }
+
+    if (!created) {
+      if (String(payment.appointmentId) !== String(appointment.id)) {
+        return res.status(409).json({
+          message: "Chave de idempotencia ja utilizada em outra operacao",
+        });
+      }
+      const summary = await syncAppointmentFinance(payment.appointmentId);
+      return res.status(200).json({
+        message: "Pagamento duplicado ignorado; baixa ja estava registrada",
+        data: { payment, duplicate: true, summary },
+      });
+    }
 
     const summary = await syncAppointmentFinance(appointment.id);
     await logAppointmentEvent({

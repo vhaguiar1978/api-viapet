@@ -1,6 +1,9 @@
 import { DataTypes } from "sequelize";
 import sequelize from "../database/config.js";
 
+// Legado mantido apenas para compatibilidade e limpeza administrativa.
+// Novos lançamentos, saldos, dashboards e relatórios devem usar `finances`.
+
 const FinancialRecords = sequelize.define(
   "FinancialRecords",
   {

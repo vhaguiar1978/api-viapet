@@ -27,6 +27,18 @@ pids
 coverage/
 .nyc_output
 
+# Production audit outputs may contain customer or financial data
+reports/*.json
+reports/*.csv
+
+# One-off production investigations/reconciliations with tenant-specific data
+scripts/audit-customer-payment-sync.js
+scripts/audit-package-debt-truth.js
+scripts/audit-appointment-payment-projections.js
+scripts/inspect-duplicate-finance-references.js
+scripts/reconcile-appointment-payment-projections.js
+scripts/reconcile-confirmed-duplicate-finances.js
+
 # Uploads
 uploads/*
 !uploads/.gitkeep

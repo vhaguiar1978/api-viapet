@@ -23,6 +23,11 @@ const AppointmentPayment = sequelize.define(
       type: DataTypes.UUID,
       allowNull: false,
     },
+    idempotencyKey: {
+      type: DataTypes.STRING(160),
+      allowNull: true,
+      comment: "Chave da operação no cliente; impede repetição da mesma baixa",
+    },
     dueDate: {
       type: DataTypes.DATEONLY,
       allowNull: false,
