@@ -12,6 +12,12 @@ function firstValidEnv(...keys) {
   return undefined;
 }
 
+function boundedIntegerEnv(key, fallback, { min, max }) {
+  const parsed = Number.parseInt(String(process.env[key] || ""), 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
 // Força IPv4 para evitar ENETUNREACH em ambientes como Render + Supabase.
 // Usamos APENAS setDefaultResultOrder — sem override global de dns.lookup
 // pois o override causava "Invalid IP address: undefined" quando o pg/sequelize
@@ -147,10 +153,13 @@ const sharedOptions = {
           },
         },
         pool: {
-          max: 10,
+          // Supabase Session Pooler limita conexoes por projeto. Cada instancia
+          // do Render abre seu proprio pool, por isso o padrao precisa ser baixo.
+          max: boundedIntegerEnv("DB_POOL_MAX", 3, { min: 1, max: 20 }),
           min: 0,
           acquire: 30000,
-          idle: 10000,
+          idle: boundedIntegerEnv("DB_POOL_IDLE_MS", 10000, { min: 5000, max: 120000 }),
+          evict: boundedIntegerEnv("DB_POOL_EVICT_MS", 5000, { min: 1000, max: 60000 }),
         },
       }
     : {}),
