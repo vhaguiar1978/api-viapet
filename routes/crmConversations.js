@@ -1,6 +1,7 @@
 import express from "express";
 import axios from "axios";
 import { Op, col, where as sequelizeWhere } from "sequelize";
+import sequelize from "../database/config.js";
 import authenticate from "../middlewares/auth.js";
 import upload from "../middlewares/fileUpload.js";
 import Settings from "../models/Settings.js";
@@ -1446,6 +1447,68 @@ router.delete("/crm-conversations/:conversationId/messages", authenticate, async
       message: "Nao foi possivel limpar a conversa",
       error: error.message,
     });
+  }
+});
+
+// Exclui somente o registro de atendimento do CRM e seus dados operacionais.
+// Tutor, pet, agenda, vendas e financeiro permanecem preservados.
+router.delete("/crm-conversations/:conversationId", authenticate, async (req, res) => {
+  try {
+    const usersId = getEstablishmentId(req);
+    if (String(req.body?.confirmation || "").trim().toUpperCase() !== "EXCLUIR") {
+      return res.status(400).json({
+        message: "Confirme a exclusao definitiva da conversa.",
+      });
+    }
+
+    const conversation = await CrmConversation.findOne({
+      where: { id: req.params.conversationId, usersId },
+    });
+    if (!conversation) {
+      return res.status(404).json({ message: "Conversa nao encontrada" });
+    }
+
+    const actor = await findTeamMember(usersId, req.user?.id);
+    if (!actor) {
+      return res.status(403).json({ message: "Usuario sem acesso a esta equipe." });
+    }
+    const actorIsOwner = ["admin", "proprietario"].includes(String(actor.role || ""));
+    if (
+      conversation.assignedUserId &&
+      String(conversation.assignedUserId) !== String(actor.id) &&
+      !actorIsOwner
+    ) {
+      const currentOwner = await findTeamMember(usersId, conversation.assignedUserId);
+      return res.status(409).json({
+        message: `Esta conversa esta sob responsabilidade de ${currentOwner?.name || "outro atendente"}.`,
+      });
+    }
+
+    const result = await sequelize.transaction(async (transaction) => {
+      const deletedJobs = await CrmResponseJob.destroy({
+        where: { conversationId: conversation.id, usersId },
+        transaction,
+      });
+      const deletedMessages = await CrmConversationMessage.destroy({
+        where: { conversationId: conversation.id, usersId },
+        transaction,
+      });
+      await conversation.destroy({ transaction });
+      return { deletedJobs, deletedMessages };
+    });
+
+    return res.json({
+      message: "Conversa excluida definitivamente.",
+      data: {
+        conversationId: conversation.id,
+        deletedMessages: result.deletedMessages,
+        deletedJobs: result.deletedJobs,
+        preserved: ["tutor", "pet", "agenda", "vendas", "financeiro"],
+      },
+    });
+  } catch (error) {
+    console.error("Erro ao excluir conversa:", error);
+    return res.status(500).json({ message: "Nao foi possivel excluir a conversa" });
   }
 });
 
