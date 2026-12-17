@@ -8,6 +8,11 @@ import Users from "../../models/Users.js";
 import Seller from "../../models/Seller.js";
 import LoginHistory from "../../models/LoginHistory.js";
 import { logActivity } from "../../service/activityLogger.js";
+import {
+  checkLoginRateLimit,
+  clearAccountLoginFailures,
+  recordFailedLogin,
+} from "../../service/loginProtection.js";
 
 const router = express.Router();
 
@@ -124,17 +129,38 @@ router.post("/login", async (req, res) => {
       return res.status(400).json({ message: "Email invalido" });
     }
 
+    const loginContext = { ip: resolveClientIp(req), account: normalizedEmail };
+    const rateLimit = checkLoginRateLimit(loginContext);
+    if (!rateLimit.allowed) {
+      res.set("Retry-After", String(rateLimit.retryAfterSeconds));
+      logActivity({
+        req,
+        modulo: "security",
+        acao: "login_rate_limited",
+        descricao: "Tentativas de login temporariamente limitadas",
+        metadata: { email: normalizedEmail, retryAfterSeconds: rateLimit.retryAfterSeconds },
+      });
+      return res.status(429).json({
+        message: "Muitas tentativas de acesso. Aguarde alguns minutos e tente novamente.",
+        retryAfter: rateLimit.retryAfterSeconds,
+      });
+    }
+
     const user = await Users.findOne({ where: { email: normalizedEmail } });
 
     if (!user) {
       const seller = await Seller.findOne({ where: { email: normalizedEmail, systemId: "VIAPET" } });
       if (seller) {
         const validSellerPassword = seller.passwordHash && await bcrypt.compare(password, seller.passwordHash);
-        if (!validSellerPassword) return res.status(401).json({ message: "Email ou senha invalidos" });
+        if (!validSellerPassword) {
+          recordFailedLogin(loginContext);
+          return res.status(401).json({ message: "Email ou senha invalidos" });
+        }
         if (seller.status === "pending") return res.status(403).json({ message: "Seu cadastro foi recebido e aguarda liberação do administrador.", code: "SELLER_APPROVAL_PENDING" });
         if (seller.status !== "active") return res.status(403).json({ message: "Acesso comercial bloqueado. Fale com o administrador." });
         const token = jwt.sign({ id: seller.id, role: "seller", establishment: null, systemId: "VIAPET" }, getJwtSecret(), { expiresIn: "7d" });
         await seller.update({ lastAccessAt: new Date() }).catch(() => {});
+        clearAccountLoginFailures(normalizedEmail);
         return res.status(200).json({
           message: `Login bem-sucedido! Bem-vindo novamente ${seller.name}`,
           token,
@@ -143,6 +169,7 @@ router.post("/login", async (req, res) => {
         });
       }
       await registerLoginHistory(null, req, "failed");
+      recordFailedLogin(loginContext);
       logActivity({
         req,
         modulo: "auth",
@@ -154,6 +181,7 @@ router.post("/login", async (req, res) => {
     }
 
     if (!user.password || typeof user.password !== "string") {
+      recordFailedLogin(loginContext);
       await registerLoginHistory(user.id, req, "failed");
       logActivity({
         req,
@@ -170,6 +198,7 @@ router.post("/login", async (req, res) => {
 
     const validPassword = await bcrypt.compare(password, user.password);
     if (!validPassword) {
+      const failedState = recordFailedLogin(loginContext);
       await registerLoginHistory(user.id, req, "failed");
       logActivity({
         req,
@@ -181,6 +210,18 @@ router.post("/login", async (req, res) => {
         descricao: "Senha incorreta",
         metadata: { reason: "wrong_password" },
       });
+      if (user.role === "admin") {
+        logActivity({
+          req,
+          userId: user.id,
+          tenantId: user.establishment || user.id,
+          nomeUsuario: user.name,
+          modulo: "security",
+          acao: "admin_login_attack",
+          descricao: "Tentativa com senha incorreta contra administrador",
+          metadata: { email: normalizedEmail, rateLimited: failedState.blocked },
+        });
+      }
       return res.status(401).json({ message: "Email ou senha invalidos" });
     }
 
@@ -222,6 +263,8 @@ router.post("/login", async (req, res) => {
     }
 
     const token = buildAuthToken(user);
+
+    clearAccountLoginFailures(normalizedEmail);
 
     await registerLoginHistory(user.id, req, "success");
     logActivity({

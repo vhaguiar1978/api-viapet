@@ -17,20 +17,23 @@ export function adminAuditMiddleware(req, res, next) {
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
     return next();
   }
-  if (!String(req.path || "").startsWith("/admin")) {
+  const requestPath = String(req.path || "");
+  if (!requestPath.startsWith("/admin") && !requestPath.startsWith("/settings/admin")) {
     return next();
   }
 
   // Captura o status final via response interceptor
   const startedAt = Date.now();
-  const adminUserId = req.user?.id || null;
 
   res.on("finish", async () => {
     try {
       // Apenas se a ação foi bem-sucedida (2xx) — falhas ficam no error log
       if (res.statusCode < 200 || res.statusCode >= 400) return;
       // Resolve nome do admin (cache simples)
-      let adminName = null;
+      // Authentication middleware runs after this global interceptor, so the
+      // authenticated actor must be read when the response finishes.
+      const adminUserId = req.user?.id || null;
+      let adminName = req.user?.name || null;
       if (adminUserId) {
         const user = await Users.findByPk(adminUserId, { attributes: ["name"] });
         adminName = user?.name || null;
@@ -62,7 +65,10 @@ export function adminAuditMiddleware(req, res, next) {
       }
       if (SKIP_ACTIONS.has(action)) return;
 
-      const safeBody = sanitizeBody(req.body);
+      const safeBody = sanitizeBody(req.body) || {};
+      safeBody.reason = String(
+        req.body?.reason || req.body?.motivo || `Ação administrativa ${action}`,
+      ).slice(0, 200);
 
       await AdminAuditLog.create({
         admin_user_id: adminUserId,

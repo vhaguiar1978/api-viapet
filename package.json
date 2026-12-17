@@ -4,7 +4,8 @@
   "main": "index.js",
   "type": "module",
   "scripts": {
-    "test": "node --test scripts/test-financial-truth.js scripts/test-data-export-security.js",
+    "test": "node --test scripts/test-financial-truth.js scripts/test-data-export-security.js scripts/test-security-access.js",
+    "test:security": "node --test scripts/test-security-access.js",
     "test:financial": "node --test scripts/test-financial-truth.js",
     "dev": "cross-env NODE_ENV=development NODE_OPTIONS=--use-system-ca nodemon index.js",
     "start": "cross-env NODE_ENV=production NODE_OPTIONS=--use-system-ca node index.js",

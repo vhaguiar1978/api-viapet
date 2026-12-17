@@ -160,7 +160,11 @@ export async function resolvePlanAccess(userOrId) {
   const planFeatures = isActiveTrial
     ? expandTrialFeatures()
     : expandPlanFeatures(plan);
-  const manualAccess = readManualAccess(accessControl, planFeatures);
+  // A trial is an entitlement promised at signup. A stale/manual access row
+  // must not block or trim it before trial_end.
+  const manualAccess = isActiveTrial
+    ? { blocked: false, reason: "", features: planFeatures }
+    : readManualAccess(accessControl, planFeatures);
 
   return {
     planId: isActiveTrial ? "trial" : plan?.id || planId,

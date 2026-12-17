@@ -170,6 +170,9 @@ app.use("/uploads", express.static("uploads", {
   immutable: true,
 }));
 app.use(attachActivityHelper);
+// Must be registered before every /admin route. It records the authenticated
+// actor on response completion, after route-level auth has populated req.user.
+app.use(adminAuditMiddleware);
 app.use(loginRouter);
 app.use(loginFuncRouter);
 app.use(registerRouter);
@@ -223,7 +226,6 @@ app.use(appointmentComandaRouter);
 app.use(vaccinePlansRouter);
 app.use(activityClientRouter);
 app.use(adminUserActivityRouter);
-app.use(adminAuditMiddleware);
 app.use(adminFinanceRouter);
 app.use(adminAddonsRouter);
 app.use(adminClientDetailRouter);

@@ -59,7 +59,15 @@ export async function getOrCreateBillingSettings() {
 
 export function buildBillingProfile(user, subscription, settings) {
   const now = new Date();
-  const expirationDate = parseValidDate(user?.expirationDate);
+  const trialEnd = parseValidDate(subscription?.trial_end);
+  const isActiveTrial =
+    String(subscription?.plan_type || "").toLowerCase() === "trial" &&
+    String(subscription?.status || "").toLowerCase() === "active" &&
+    trialEnd &&
+    trialEnd.getTime() >= now.getTime();
+  // While the trial is active its own end date is authoritative. Older
+  // user.expirationDate values must never shorten the promised trial period.
+  const expirationDate = isActiveTrial ? trialEnd : parseValidDate(user?.expirationDate);
   const daysUntilExpiry = expirationDate ? calculateDaysUntil(expirationDate, now) : null;
   const reminderDays = Number(settings?.reminderDays || DEFAULT_BILLING_VALUES.reminderDays) || DEFAULT_BILLING_VALUES.reminderDays;
   const promotionalMonths = Number(settings?.promotionalMonths || DEFAULT_BILLING_VALUES.promotionalMonths) || DEFAULT_BILLING_VALUES.promotionalMonths;
@@ -102,7 +110,7 @@ export function buildBillingProfile(user, subscription, settings) {
   const reminderDue = !isFree && daysUntilExpiry != null && daysUntilExpiry <= reminderDays && daysUntilExpiry >= 0;
   const overdue = !isFree && daysUntilExpiry != null && daysUntilExpiry < 0;
   const withinGracePeriod = overdue && daysUntilExpiry >= -ACCESS_GRACE_DAYS;
-  const accessBlocked = !isFree && daysUntilExpiry != null && daysUntilExpiry < -ACCESS_GRACE_DAYS;
+  const accessBlocked = !isActiveTrial && !isFree && daysUntilExpiry != null && daysUntilExpiry < -ACCESS_GRACE_DAYS;
 
   let noticeKind = "hidden";
   if (accessBlocked) {
@@ -115,6 +123,7 @@ export function buildBillingProfile(user, subscription, settings) {
 
   return {
     stage,
+    isActiveTrial,
     planType,
     selectedPlanId,
     selectedPlanName: selectedPublicPlan?.name || "ViaPet Essencial",
