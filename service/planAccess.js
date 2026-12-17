@@ -10,9 +10,9 @@ const FEATURE_EXPANSIONS = {
   agenda: ["agenda"],
   cadastros: ["cadastros", "clientes", "pets", "configuracoes"],
   pacotinhos: ["pacotes"],
-  financeiro: ["financeiro", "venda"],
+  financeiro: ["financeiro", "venda", "viacentral"],
   relatorios: ["financeiro"],
-  crm: ["crm", "mensagens", "viacentral"],
+  crm: ["crm", "mensagens"],
   whatsapp: ["whatsapp"],
   ia: ["crm-ai"],
   multiusuario: ["configuracoes"],
@@ -47,7 +47,12 @@ export function getSubscriptionPlanId(subscription) {
 }
 
 function expandPlanFeatures(plan) {
-  const features = new Set(["configuracoes"]);
+  // Tutor/pet/service registration is a core workflow in every public plan.
+  // Keep it available even if persisted plan settings predate this feature map.
+  const features = new Set([
+    ...FEATURE_EXPANSIONS.cadastros,
+    "configuracoes",
+  ]);
   for (const item of plan?.features || []) {
     if (!item?.included || item?.status === "soon") continue;
     for (const feature of FEATURE_EXPANSIONS[item.key] || []) {
@@ -55,6 +60,18 @@ function expandPlanFeatures(plan) {
     }
   }
   return [...features];
+}
+
+function expandTrialFeatures() {
+  // During the signup trial, all currently available product features are
+  // enabled. AI remains an explicit paid add-on, and fiscal is not yet live.
+  return [
+    ...new Set(
+      Object.entries(FEATURE_EXPANSIONS)
+        .filter(([key]) => key !== "ia")
+        .flatMap(([, features]) => features),
+    ),
+  ];
 }
 
 function readManualAccess(accessControl, planFeatures) {
@@ -80,8 +97,14 @@ function readManualAccess(accessControl, planFeatures) {
   const configured = Array.isArray(accessControl.features)
     ? accessControl.features.map(String)
     : [];
+  // Manual access can contain grouped feature IDs from older/admin setups.
+  // Expand those IDs before checking route-level entitlements (for example,
+  // the `cadastros` permission must authorize the `clientes` route).
+  const configuredFeatures = new Set(
+    configured.flatMap((feature) => FEATURE_EXPANSIONS[feature] || [feature]),
+  );
   const features = configured.length
-    ? planFeatures.filter((feature) => configured.includes(feature))
+    ? planFeatures.filter((feature) => configuredFeatures.has(feature))
     : planFeatures;
   return { blocked: false, reason: "", features };
 }
@@ -129,12 +152,19 @@ export async function resolvePlanAccess(userOrId) {
   const plans = normalizePublicPlans(settings?.publicPlans);
   const planId = getSubscriptionPlanId(subscription);
   const plan = plans.find((item) => item.id === planId) || plans[0];
-  const planFeatures = expandPlanFeatures(plan);
+  const isActiveTrial =
+    String(subscription?.plan_type || "").toLowerCase() === "trial" &&
+    String(subscription?.status || "").toLowerCase() === "active" &&
+    subscription?.trial_end &&
+    new Date(subscription.trial_end).getTime() >= Date.now();
+  const planFeatures = isActiveTrial
+    ? expandTrialFeatures()
+    : expandPlanFeatures(plan);
   const manualAccess = readManualAccess(accessControl, planFeatures);
 
   return {
-    planId: plan?.id || planId,
-    planName: plan?.name || "Plano ViaPet",
+    planId: isActiveTrial ? "trial" : plan?.id || planId,
+    planName: isActiveTrial ? "Acesso completo por 30 dias" : plan?.name || "Plano ViaPet",
     features: manualAccess.features,
     planFeatures,
     blocked: manualAccess.blocked,
