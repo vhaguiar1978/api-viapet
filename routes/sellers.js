@@ -1,5 +1,6 @@
 import express from "express";
 import { Op } from "sequelize";
+import { randomBytes, createHash } from "node:crypto";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import QRCode from "qrcode";
@@ -32,6 +33,11 @@ const sellerAuth = async (req, res, next) => { try { const token = req.headers.a
 
 router.post("/seller-register", async (req, res) => {
   try {
+    const invitationToken = String(req.body.invitationToken || "").trim();
+    const invitation = invitationToken ? jwt.verify(invitationToken, jwtSecret(), { issuer: "viapet-seller-invitation" }) : null;
+    if (invitation && (invitation.role !== "seller_invitation" || invitation.systemId !== SELLER_SYSTEM_ID || invitation.exp < Math.floor(Date.now() / 1000))) {
+      return res.status(400).json({ message: "Este convite é inválido ou expirou. Peça um novo link ao administrador." });
+    }
     const name = String(req.body.name || "").trim();
     const email = String(req.body.email || "").trim().toLowerCase();
     const phone = String(req.body.phone || "").replace(/\D/g, "").slice(0, 20);
@@ -42,10 +48,18 @@ router.post("/seller-register", async (req, res) => {
     const baseCode = normalizeSellerCode(name).slice(0, 48) || "VENDEDOR";
     let code = `${baseCode}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
     while (await Seller.count({ where: { systemId: SELLER_SYSTEM_ID, code } })) code = `${baseCode}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-    const seller = await Seller.create({ systemId: SELLER_SYSTEM_ID, name, email, phone, whatsapp: phone, document: req.body.document || null,
-      joinedAt: new Date().toISOString().slice(0, 10), status: "pending", code, notes: req.body.notes || null, passwordHash: await bcrypt.hash(password, 12) });
-    await SellerAuditLog.create({ systemId: SELLER_SYSTEM_ID, action: "seller_registration_requested", newSellerId: seller.id, metadata: { email, phone } });
-    return res.status(201).json({ ok: true, message: "Cadastro enviado. Você poderá entrar após a liberação do administrador." });
+    const seller = await sequelize.transaction(async (transaction) => {
+      const created = await Seller.create({ systemId: SELLER_SYSTEM_ID, name, email, phone, whatsapp: phone, document: req.body.document || null,
+        joinedAt: new Date().toISOString().slice(0, 10), status: invitation ? "active" : "pending", code, notes: req.body.notes || null, passwordHash: await bcrypt.hash(password, 12) }, { transaction });
+      if (invitation) {
+        await CommissionRule.create({ sellerId: created.id, systemId: SELLER_SYSTEM_ID, planId: null, calculationType: "percentage",
+          value: Math.max(0, Number(invitation.commissionValue || 0)), recurrenceType: "recurring", active: true }, { transaction });
+      }
+      await SellerAuditLog.create({ systemId: SELLER_SYSTEM_ID, action: invitation ? "seller_invitation_accepted" : "seller_registration_requested",
+        newSellerId: created.id, metadata: { email, phone } }, { transaction });
+      return created;
+    });
+    return res.status(201).json({ ok: true, message: invitation ? "Acesso criado. Você já pode entrar na área comercial." : "Cadastro enviado. Você poderá entrar após a liberação do administrador." });
   } catch (error) { return res.status(500).json({ message: "Não foi possível concluir o cadastro.", error: error.message }); }
 });
 
@@ -63,20 +77,22 @@ router.post("/seller-auth/login", async (req, res) => { const seller = await Sel
 
 router.get("/seller-dashboard", sellerAuth, async (req, res) => { const sellerId = req.seller.id;
   const [links, commissions] = await Promise.all([SellerCustomer.findAll({ where: { sellerId } }), Commission.findAll({ where: { sellerId } })]);
-  const userIds = links.map((x) => x.userId); const users = userIds.length ? await Users.findAll({ where: { id: { [Op.in]: userIds } }, attributes: ["id", "name", "companyName", "email", "createdAt", "plan", "expirationDate"] }) : [];
+  const userIds = links.map((x) => x.userId); const users = userIds.length ? await Users.findAll({ where: { id: { [Op.in]: userIds } }, attributes: ["id", "name", "companyName", "email", "phone", "createdAt", "plan", "expirationDate"] }) : [];
   const [subs, addons, clientAddons] = await Promise.all([
     userIds.length ? Subscription.findAll({ where: { user_id: { [Op.in]: userIds } }, order: [["created_at", "DESC"]] }) : [],
     Addon.findAll({ where: { active: true }, order: [["sort_order", "ASC"], ["name", "ASC"]] }),
     userIds.length ? ClientAddon.findAll({ where: { client_user_id: { [Op.in]: userIds } } }) : [],
   ]);
   const subMap = new Map(); for (const sub of subs) if (!subMap.has(sub.user_id)) subMap.set(sub.user_id, sub);
+  const linkMap = new Map(links.map((link) => [link.userId, link]));
   const clientAddonMap = new Map(); for (const item of clientAddons) { const list = clientAddonMap.get(item.client_user_id) || []; list.push(item); clientAddonMap.set(item.client_user_id, list); }
   const amountBy = (status) => commissions.filter((x) => status.includes(x.status)).reduce((sum, x) => sum + Number(x.commissionAmount), 0);
   return res.json({ ok: true, data: { seller: sellerDto(req.seller), link: `${process.env.FRONTEND_URL || "https://viapet.app"}/cadastro?ref=${req.seller.code}`,
     metrics: { customers: links.length, active: users.filter((x) => x.plan).length, trial: subs.filter((x) => x.plan_type === "trial" && x.status === "active").length,
       pending: amountBy(["pending"]), approved: amountBy(["approved"]), paid: amountBy(["paid"]) },
     catalog: addons,
-    customers: users.map((x) => ({ ...x.toJSON(), subscription: subMap.get(x.id) || null,
+    customers: users.map((x) => ({ ...x.toJSON(), attributedAt: linkMap.get(x.id)?.attributedAt || linkMap.get(x.id)?.createdAt || null,
+      attributionSource: linkMap.get(x.id)?.source || "seller", subscription: subMap.get(x.id) || null,
       products: addons.map((addon) => { const owned = (clientAddonMap.get(x.id) || []).find((item) => item.addon_id === addon.id); return { id: addon.id, key: addon.key, name: addon.name, description: addon.description,
         catalogPrice: addon.default_amount, contracted: owned?.status === "active" || owned?.status === "trial", status: owned?.status || "available", price: owned?.amount_override ?? addon.default_amount }; }) })), commissions } }); });
 router.get("/seller-dashboard/qr", sellerAuth, async (req, res) => { const link = `${process.env.FRONTEND_URL || "https://viapet.app"}/cadastro?ref=${req.seller.code}`;
@@ -90,6 +106,17 @@ router.get("/admin/sellers", ...admin, async (_req, res) => {
     clicks: await Referral.count({ where: { sellerId: seller.id } }),
   })));
   return res.json({ ok: true, data });
+});
+
+router.post("/admin/seller-invitations", ...admin, async (req, res) => {
+  const commissionValue = Number(req.body.commissionValue ?? 12);
+  if (!Number.isFinite(commissionValue) || commissionValue < 0 || commissionValue > 100) {
+    return res.status(400).json({ message: "Informe uma comissão entre 0 e 100%." });
+  }
+  const token = jwt.sign({ role: "seller_invitation", systemId: SELLER_SYSTEM_ID, commissionValue,
+    nonce: randomBytes(16).toString("hex") }, jwtSecret(), { expiresIn: "7d", issuer: "viapet-seller-invitation" });
+  const link = `${process.env.FRONTEND_URL || "https://viapet.app"}/cadastro-vendedor?convite=${encodeURIComponent(token)}`;
+  return res.status(201).json({ ok: true, data: { link, expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString() } });
 });
 
 router.post("/admin/sellers", ...admin, async (req, res) => {

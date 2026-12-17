@@ -18,7 +18,8 @@ const router = express.Router();
 router.get("/admin/finance/snapshot", authenticate, adminMiddleware, async (req, res) => {
   try {
     const month = req.query?.month ? String(req.query.month).slice(0, 7) : null;
-    const data = await addonBilling.financialSnapshot({ month });
+    const section = req.query?.section === "insights" ? "insights" : "core";
+    const data = await addonBilling.financialSnapshot({ month, section });
     return res.json({ ok: true, data });
   } catch (error) {
     console.error("[finance/snapshot]", error);

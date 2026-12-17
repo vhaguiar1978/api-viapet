@@ -4,8 +4,82 @@ import authenticate from "../middlewares/auth.js";
 import adminMiddleware from "../middlewares/admin.js";
 import TutorialCategory from "../models/TutorialCategory.js";
 import TutorialVideo from "../models/TutorialVideo.js";
+import AssistantEvent from "../models/AssistantEvent.js";
 
 const router = express.Router();
+
+const ALLOWED_ASSISTANT_EVENTS = new Set([
+  "question", "unresolved", "guide", "tutorial_progress", "tutorial_completed",
+  "video", "missing_video", "resolved", "not_resolved", "human_support", "stop",
+  "fill", "navigate",
+]);
+
+function cleanText(value, maxLength = 500) {
+  return String(value || "").trim().slice(0, maxLength);
+}
+
+router.post("/assistant/events", authenticate, async (req, res) => {
+  try {
+    const eventType = cleanText(req.body?.event_type, 40);
+    if (!ALLOWED_ASSISTANT_EVENTS.has(eventType)) {
+      return res.status(400).json({ message: "Evento do assistente inválido" });
+    }
+    const tenantId = String(req.user.establishment || req.user.id);
+    const event = await AssistantEvent.create({
+      tenant_id: tenantId,
+      user_id: String(req.user.id),
+      event_type: eventType,
+      topic_key: cleanText(req.body?.topic_key, 120) || null,
+      question: cleanText(req.body?.question, 2000) || null,
+      screen: cleanText(req.body?.screen, 120) || null,
+      route: cleanText(req.body?.route, 240) || null,
+      resolved: typeof req.body?.resolved === "boolean" ? req.body.resolved : null,
+      needs_tutorial: req.body?.needs_tutorial === true,
+      metadata: req.body?.metadata && typeof req.body.metadata === "object" ? req.body.metadata : null,
+    });
+    return res.status(201).json({ ok: true, data: { id: event.id } });
+  } catch (error) {
+    console.error("[assistant/events POST]", error);
+    return res.status(500).json({ message: "Erro ao registrar evento do assistente" });
+  }
+});
+
+router.get("/admin/assistant/analytics", authenticate, adminMiddleware, async (req, res) => {
+  try {
+    const days = Math.min(Math.max(Number(req.query.days) || 30, 1), 365);
+    const since = new Date(Date.now() - days * 86400000);
+    const where = { created_at: { [Op.gte]: since } };
+    const events = await AssistantEvent.findAll({ where, order: [["created_at", "DESC"]], limit: 5000, raw: true });
+    const count = (type) => events.filter((item) => item.event_type === type).length;
+    const topics = new Map();
+    events.forEach((item) => {
+      if (!item.topic_key) return;
+      const current = topics.get(item.topic_key) || { topic_key: item.topic_key, questions: 0, guides: 0, videos: 0, unresolved: 0 };
+      if (item.event_type === "question") current.questions += 1;
+      if (item.event_type === "guide") current.guides += 1;
+      if (item.event_type === "video") current.videos += 1;
+      if (item.event_type === "unresolved") current.unresolved += 1;
+      topics.set(item.topic_key, current);
+    });
+    return res.json({
+      ok: true,
+      data: {
+        period_days: days,
+        total_questions: count("question") + count("unresolved"),
+        resolved: count("resolved"),
+        not_resolved: count("not_resolved"),
+        human_support: count("human_support"),
+        tutorial_views: count("guide"),
+        video_views: count("video"),
+        topics: [...topics.values()].sort((a, b) => b.questions - a.questions),
+        unresolved: events.filter((item) => item.event_type === "unresolved").slice(0, 200),
+      },
+    });
+  } catch (error) {
+    console.error("[admin/assistant/analytics GET]", error);
+    return res.status(500).json({ message: "Erro ao consultar analytics do assistente" });
+  }
+});
 
 function slugify(value) {
   return String(value || "")

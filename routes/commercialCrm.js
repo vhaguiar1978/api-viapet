@@ -30,6 +30,27 @@ router.get("/commercial/leads", auth, async (req, res) => {
   return res.json({ ok: true, data: rows });
 });
 
+router.post("/commercial/leads", auth, async (req, res) => {
+  const businessName = String(req.body.businessName || "").trim();
+  if (!businessName) return res.status(400).json({ message: "Informe o nome da empresa." });
+  const phone = cleanPhone(req.body.phone);
+  const externalId = `manual:${req.seller.id}:${phone || businessName.toLowerCase().replace(/\s+/g, "-")}`.slice(0, 180);
+  const [lead, created] = await CommercialLead.findOrCreate({
+    where: { systemId: "VIAPET", sourceProvider: "manual", externalId },
+    defaults: {
+      sellerId: req.seller.id, ownerType: "seller", businessName,
+      segment: String(req.body.segment || "").trim() || null,
+      city: String(req.body.city || "").trim() || null,
+      state: String(req.body.state || "").trim().toUpperCase() || null,
+      phone, whatsapp: phone, website: String(req.body.website || "").trim() || null,
+      stage: "found", contactPermission: "unknown", metadata: { source: "manual" },
+    },
+  });
+  if (!created && lead.sellerId !== req.seller.id) return res.status(409).json({ message: "Esta empresa já pertence a outra carteira comercial." });
+  if (created) await CommercialLeadEvent.create({ systemId: "VIAPET", leadId: lead.id, eventType: "lead_found", newStage: "found", newSellerId: req.seller.id, actorType: "seller", actorId: req.seller.id, metadata: { provider: "manual" } });
+  return res.status(created ? 201 : 200).json({ ok: true, data: lead, created });
+});
+
 router.post("/commercial/prospecting/search", auth, async (req, res) => {
   try {
     const segment = String(req.body.segment || "").trim(), state = String(req.body.state || "").trim(), city = String(req.body.city || "").trim(), neighborhood = String(req.body.neighborhood || "").trim();

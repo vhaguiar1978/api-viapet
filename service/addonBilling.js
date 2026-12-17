@@ -388,19 +388,25 @@ export async function cohortByMonth(months = 6) {
 /**
  * Resumo financeiro consolidado para a tela /admin/financeiro.
  */
-export async function financialSnapshot({ month } = {}) {
+export async function financialSnapshot({ month, section = "all" } = {}) {
   const reference = month ? new Date(`${month}-01T00:00:00Z`) : new Date();
   const periodFrom = startOfMonth(reference);
   const periodTo = endOfMonth(reference);
 
-  const [mrr, received, inadimplencia, forecast, series, ltv, cohorts] = await Promise.all([
+  if (section === "insights") {
+    const [forecast, series, ltv, cohorts] = await Promise.all([
+      forecast90Days(),
+      revenueMonthlySeries(12),
+      ltvAverage(),
+      cohortByMonth(6),
+    ]);
+    return { forecast, series, ltv, cohorts };
+  }
+
+  const [mrr, received, inadimplencia] = await Promise.all([
     computeMRR(),
     revenueForPeriod({ from: periodFrom, to: periodTo }),
     inadimplenciaList(),
-    forecast90Days(),
-    revenueMonthlySeries(12),
-    ltvAverage(),
-    cohortByMonth(6),
   ]);
 
   // Contagem de usuários ativos (pagantes vs trial)
@@ -411,7 +417,7 @@ export async function financialSnapshot({ month } = {}) {
     where: { status: "active", plan_type: "trial" },
   });
 
-  return {
+  const core = {
     period: {
       label: `${String(periodFrom.getUTCMonth() + 1).padStart(2, "0")}/${periodFrom.getUTCFullYear()}`,
       from: periodFrom,
@@ -421,11 +427,12 @@ export async function financialSnapshot({ month } = {}) {
     mrr,
     received,
     inadimplencia: { total: inadimplencia.total, count: inadimplencia.count },
-    forecast,
-    series,
-    ltv,
-    cohorts,
   };
+  if (section === "all") {
+    const insights = await financialSnapshot({ month, section: "insights" });
+    return { ...core, ...insights };
+  }
+  return core;
 }
 
 export default {

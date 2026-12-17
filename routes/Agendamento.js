@@ -53,6 +53,44 @@ function getMissingRequiredFields(payload, requiredFields) {
   });
 }
 
+async function findAppointmentDuplicate({
+  establishmentId,
+  petId,
+  serviceId,
+  date,
+  time,
+  excludeId = "",
+  packageGroupId = "",
+  packageNumber = 0,
+  transaction,
+}) {
+  const where = {
+    usersId: establishmentId,
+    petId,
+    serviceId,
+    date,
+    time,
+    status: { [Op.notIn]: ["cancelado", "cancelada", "canceled", "cancelled"] },
+  };
+  if (excludeId) where.id = { [Op.ne]: excludeId };
+
+  const candidates = await Appointment.findAll({
+    where,
+    attributes: ["id", "date", "time", "packageGroupId", "packageNumber", "packageMax"],
+    transaction,
+    ...(transaction ? { lock: transaction.LOCK.UPDATE } : {}),
+  });
+  return candidates[0] || null;
+}
+
+function duplicateAppointmentResponse(res, duplicate) {
+  return res.status(409).json({
+    code: "APPOINTMENT_DUPLICATE_CONFIRMATION_REQUIRED",
+    message: "Ja existe um agendamento para este pet, servico, data e horario.",
+    data: { appointmentId: duplicate.id, date: duplicate.date, time: duplicate.time },
+  });
+}
+
 function isComandaManagedFinanceReference(reference) {
   return /^appointment_(payment:|balance:|free:)/.test(String(reference || ""));
 }
@@ -327,6 +365,7 @@ router.post("/appointments", auth, async (req, res) => {
       package: isPackage,
       packageNumber,
       packageMax,
+      allowDuplicate,
     } = req.body;
 
     // Verifica se o pet existe e pertence ao estabelecimento
@@ -336,11 +375,29 @@ router.post("/appointments", auth, async (req, res) => {
         usersId: req.user.establishment,
       },
       transaction,
+      lock: transaction.LOCK.UPDATE,
     });
 
     if (!pet) {
       await transaction.rollback();
       return res.status(404).json({ message: "Pet não encontrado" });
+    }
+
+    if (!allowDuplicate) {
+      const duplicate = await findAppointmentDuplicate({
+        establishmentId: req.user.establishment,
+        petId,
+        serviceId,
+        date,
+        time,
+        packageGroupId,
+        packageNumber,
+        transaction,
+      });
+      if (duplicate) {
+        await transaction.rollback();
+        return duplicateAppointmentResponse(res, duplicate);
+      }
     }
 
     // Busca o cliente para enviar mensagem
@@ -1145,6 +1202,7 @@ router.put("/appointments/:id", auth, async (req, res) => {
       package: isPackage,
       packageNumber,
       packageMax,
+      allowDuplicate,
     } = req.body;
 
     console.log("PUT /appointments/:id - Request Params:", req.params);
@@ -1159,6 +1217,20 @@ router.put("/appointments/:id", auth, async (req, res) => {
 
     if (!appointment) {
       return res.status(404).json({ message: "Agendamento nao encontrado" });
+    }
+
+    if (!allowDuplicate) {
+      const duplicate = await findAppointmentDuplicate({
+        establishmentId: req.user.establishment,
+        petId: petId || appointment.petId,
+        serviceId: serviceId || appointment.serviceId,
+        date: date || appointment.date,
+        time: time || appointment.time,
+        excludeId: appointment.id,
+        packageGroupId: packageGroupId !== undefined ? packageGroupId : appointment.packageGroupId,
+        packageNumber: packageNumber !== undefined ? packageNumber : appointment.packageNumber,
+      });
+      if (duplicate) return duplicateAppointmentResponse(res, duplicate);
     }
 
     const linkedFinance = appointment.financeId
@@ -1602,6 +1674,7 @@ router.post("/appointments/package", auth, async (req, res) => {
       sellerName,
       type,
       packageGroupId: requestedPackageGroupId,
+      allowDuplicate,
     } = req.body;
     const packageGroupId =
       String(requestedPackageGroupId || "").trim() || `pkg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -1679,11 +1752,45 @@ router.post("/appointments/package", auth, async (req, res) => {
         usersId: req.user.establishment,
       },
       transaction,
+      lock: transaction.LOCK.UPDATE,
     });
 
     if (!pet) {
       await transaction.rollback();
       return res.status(404).json({ message: "Pet não encontrado" });
+    }
+
+    if (!allowDuplicate) {
+      const requestedSlots = new Set();
+      for (const [index, occurrence] of dates.entries()) {
+        const date = String(occurrence?.date || "").slice(0, 10);
+        const time = String(occurrence?.time || "").slice(0, 5);
+        const slotKey = `${date}|${time}`;
+        if (requestedSlots.has(slotKey)) {
+          await transaction.rollback();
+          return res.status(409).json({
+            code: "APPOINTMENT_DUPLICATE_CONFIRMATION_REQUIRED",
+            message: "O pacote contém mais de um agendamento do mesmo pet, serviço, data e horário.",
+            data: { date, time },
+          });
+        }
+        requestedSlots.add(slotKey);
+
+        const duplicate = await findAppointmentDuplicate({
+          establishmentId: req.user.establishment,
+          petId,
+          serviceId,
+          date,
+          time,
+          packageGroupId,
+          packageNumber: index + 1,
+          transaction,
+        });
+        if (duplicate) {
+          await transaction.rollback();
+          return duplicateAppointmentResponse(res, duplicate);
+        }
+      }
     }
 
     // Buscar serviço para mensagem

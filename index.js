@@ -1,4 +1,5 @@
 import express from "express";
+import compression from "compression";
 import bodyParser from "body-parser";
 import { DataTypes } from "sequelize";
 import "./config/env.js"; // Carregar configurações de ambiente
@@ -84,6 +85,10 @@ process.env.TZ = "America/Sao_Paulo";
 const app = express();
 app.set("trust proxy", 1);
 
+// JSON e textos da API comprimidos reduzem bastante a transferencia das
+// listagens maiores em conexoes moveis. Respostas pequenas ficam intactas.
+app.use(compression({ threshold: 1024 }));
+
 function sanitizeForwardedForHeader(value) {
   if (typeof value !== "string") return undefined;
   const cleaned = value
@@ -113,7 +118,12 @@ app.use(
   bodyParser.json({
     limit: "10mb",
     verify: (req, _res, buf) => {
-      req.rawBody = buf;
+      // A assinatura da Meta exige os bytes exatos apenas neste webhook.
+      // Evita manter uma segunda copia (potencialmente de 10 MB) em todas as
+      // operacoes comuns de cadastro, agenda, vendas e financeiro.
+      if (req.originalUrl?.startsWith("/api/webhooks/whatsapp")) {
+        req.rawBody = buf;
+      }
     },
   })
 );
@@ -155,7 +165,10 @@ app.get("/api/db-status", async (_req, res) => {
     return res.status(500).json({ ok: false, db: "erro", error: err.message, config: info });
   }
 });
-app.use("/uploads", express.static("uploads"));
+app.use("/uploads", express.static("uploads", {
+  maxAge: "7d",
+  immutable: true,
+}));
 app.use(attachActivityHelper);
 app.use(loginRouter);
 app.use(loginFuncRouter);
@@ -1078,6 +1091,21 @@ async function ensureCrmAiLearningSchema() {
   }
 }
 
+async function ensureSmartZonesSchema() {
+  try {
+    const queryInterface = sequelize.getQueryInterface();
+    const transportSettings = await queryInterface.describeTable("transport_settings");
+    if (!transportSettings.smartZones) await queryInterface.addColumn("transport_settings", "smartZones", { type: DataTypes.JSON, allowNull: true });
+    if (!transportSettings.smartZonesHistory) await queryInterface.addColumn("transport_settings", "smartZonesHistory", { type: DataTypes.JSON, allowNull: false, defaultValue: [] });
+    const customers = await queryInterface.describeTable("custumers");
+    if (!customers.logisticsZoneColor) await queryInterface.addColumn("custumers", "logisticsZoneColor", { type: DataTypes.STRING(16), allowNull: true });
+    if (!customers.logisticsSectorCode) await queryInterface.addColumn("custumers", "logisticsSectorCode", { type: DataTypes.STRING(2), allowNull: true });
+    if (!customers.logisticsDistanceKm) await queryInterface.addColumn("custumers", "logisticsDistanceKm", { type: DataTypes.DECIMAL(8, 2), allowNull: true });
+  } catch (error) {
+    console.error("Nao foi possivel validar o schema de zonas inteligentes:", error?.message);
+  }
+}
+
 async function reinitBaileysSessions() {
   // Apos restart, reabre as conexoes Baileys de quem ja tinha sessao salva.
   // Sem isso, os usuarios continuam recebendo "connected" no DB mas o socket
@@ -1123,6 +1151,7 @@ sequelize
     await ensureAdminAuditSchema();
     await ensureAlertsSchema();
     await ensureCrmAiLearningSchema();
+    await ensureSmartZonesSchema();
     console.log("Conectado ao banco de dados");
     // Reabre sessoes Baileys em background (nao bloqueia startup)
     if (process.env.DISABLE_BAILEYS_REINIT !== "true") {

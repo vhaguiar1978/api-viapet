@@ -13,7 +13,7 @@ import InactiveUserAutomation from "../models/InactiveUserAutomation.js";
 import AiKnowledge from "../models/AiKnowledge.js";
 import WhatsappConsent from "../models/WhatsappConsent.js";
 import AiUsageLog from "../models/AiUsageLog.js";
-import { sendTextMessage } from "./whatsappOfficial/whatsappSendService.js";
+import { sendTemplateMessage, sendTextMessage } from "./whatsappOfficial/whatsappSendService.js";
 import { normalizePhone } from "./whatsappOfficial/phone.js";
 import { openaiChat, OPENAI_DEFAULT_MODEL } from "./openaiClient.js";
 
@@ -72,6 +72,9 @@ export function canContactInactiveUser({ user, consent, automation, settings = {
   if (!consent) {
     return { allowed: false, reason: "sem_consentimento" };
   }
+  if (consent.consentSource === "admin_manual") {
+    return { allowed: false, reason: "sem_consentimento" };
+  }
   if (consent?.optOutAt || consent?.consentStatus === "opt_out") {
     return { allowed: false, reason: "opt_out" };
   }
@@ -86,6 +89,15 @@ export function canContactInactiveUser({ user, consent, automation, settings = {
   }
   if (settings.automationEnabled === false) {
     return { allowed: false, reason: "automacao_desligada" };
+  }
+  if (settings.aiEnabled !== true || !String(process.env.OPENAI_API_KEY || "").trim()) {
+    return { allowed: false, reason: "ia_nao_configurada" };
+  }
+  if (!String(settings.initialTemplateName || "").trim()) {
+    return { allowed: false, reason: "modelo_reativacao_nao_configurado" };
+  }
+  if (!String(settings.senderId || "").trim()) {
+    return { allowed: false, reason: "remetente_nao_configurado" };
   }
   const hour = now.getHours();
   const start = Number(String(settings.contactStart || "09:00").slice(0, 2));
@@ -115,6 +127,8 @@ function defaultSettings() {
     contactEnd: process.env.WHATSAPP_IA_CONTACT_END || "18:00",
     maxAttempts: Number(process.env.WHATSAPP_IA_MAX_ATTEMPTS || 4),
     model: process.env.WHATSAPP_IA_MODEL || process.env.OPENAI_MODEL || OPENAI_DEFAULT_MODEL,
+    initialTemplateName: process.env.WHATSAPP_IA_INITIAL_TEMPLATE_NAME || "",
+    senderId: process.env.WHATSAPP_IA_SENDER_ID || "",
     temperature: Number(process.env.WHATSAPP_IA_TEMPERATURE || 0.4),
     initialTemplate:
       process.env.WHATSAPP_IA_INITIAL_TEMPLATE ||
@@ -122,6 +136,16 @@ function defaultSettings() {
     subscriptionUrl: process.env.VIAPET_SUBSCRIPTION_URL || "",
     supportPhone: process.env.VIAPET_SUPPORT_PHONE || "551120977579",
   };
+}
+
+async function getWhatsappIaSenderId(settings = defaultSettings()) {
+  if (String(settings.senderId || "").trim()) return String(settings.senderId).trim();
+  const connection = await WhatsappConnection.findOne({
+    where: { status: "connected" },
+    order: [["updatedAt", "DESC"]],
+    attributes: ["companyId"],
+  });
+  return String(connection?.companyId || "").trim();
 }
 
 export async function getAdminWhatsappIaSettings() {
@@ -291,6 +315,7 @@ export async function processDueInactiveAutomations({ limit = 30 } = {}) {
   if (settings.automationEnabled !== true) {
     return { processed: 0, sent: 0, blocked: 0, skipped: 0, reason: "automation_disabled" };
   }
+  const senderId = await getWhatsappIaSenderId(settings);
 
   const dueRows = await InactiveUserAutomation.findAll({
     where: {
@@ -315,21 +340,32 @@ export async function processDueInactiveAutomations({ limit = 30 } = {}) {
 
     const organizationId = user.establishment || user.id;
     const consent = await WhatsappConsent.findOne({ where: { organizationId, userId: user.id } });
-    const contactCheck = canContactInactiveUser({ user, consent, automation, settings });
+    const contactCheck = canContactInactiveUser({
+      user,
+      consent,
+      automation,
+      settings: { ...settings, senderId },
+    });
 
     if (!contactCheck.allowed) {
+      const terminalBlock = [
+        "telefone_invalido",
+        "sem_consentimento",
+        "opt_out",
+        "limite_tentativas",
+      ].includes(contactCheck.reason);
       await automation.update({
-        status: contactCheck.reason === "fora_do_horario" ? automation.status : "blocked",
-        nextContactAt: contactCheck.reason === "fora_do_horario" ? new Date(Date.now() + 60 * 60 * 1000) : automation.nextContactAt,
+        status: terminalBlock ? "blocked" : automation.status,
+        nextContactAt: terminalBlock ? automation.nextContactAt : new Date(Date.now() + 60 * 60 * 1000),
         metadata: { ...(automation.metadata || {}), blockReason: contactCheck.reason },
       });
-      if (contactCheck.reason === "fora_do_horario") skipped += 1;
-      else blocked += 1;
+      if (terminalBlock) blocked += 1;
+      else skipped += 1;
       continue;
     }
 
     const step = Math.max(1, Number(automation.currentStep || 1));
-    const body = renderTemplate(settings.initialTemplate, user);
+    const body = `[template] ${settings.initialTemplateName}`;
 
     try {
       const [conversation] = await WhatsappIaConversation.findOrCreate({
@@ -345,10 +381,12 @@ export async function processDueInactiveAutomations({ limit = 30 } = {}) {
         },
       });
 
-      const sentMessage = await sendTextMessage({
-        companyId: organizationId,
+      const sentMessage = await sendTemplateMessage({
+        companyId: senderId,
         to: contactCheck.phone,
-        body,
+        templateName: settings.initialTemplateName,
+        language: "pt_BR",
+        components: [{ type: "body", parameters: [{ type: "text", text: String(user.name || "tudo bem") }] }],
         conversationId: conversation.id,
       });
 
@@ -637,21 +675,34 @@ export async function startInactiveConversation({ adminUserId, userId }) {
   const user = await Users.findByPk(userId);
   if (!user) throw new Error("Usuario nao encontrado");
   const organizationId = user.establishment || user.id;
-  const [consent] = await WhatsappConsent.findOrCreate({
-    where: { organizationId, userId: user.id },
-    defaults: {
-      organizationId,
-      userId: user.id,
-      phoneNumber: normalizePhone(user.phone || ""),
-      consentStatus: "granted",
-      consentSource: "admin_manual",
-      consentAt: new Date(),
-    },
-  });
+  const consent = await WhatsappConsent.findOne({ where: { organizationId, userId: user.id } });
+  if (
+    !consent ||
+    consent.consentStatus !== "granted" ||
+    consent.optOutAt ||
+    normalizePhone(consent.phoneNumber || "") !== normalizePhone(user.phone || "")
+  ) {
+    throw new Error("Contato bloqueado: o usuario ainda nao autorizou mensagens pelo WhatsApp.");
+  }
   const automation = await ensureInactiveAutomationForUser(user, settings);
-  const contactCheck = canContactInactiveUser({ user, consent, automation, settings });
+  const contactCheck = canContactInactiveUser({
+    user,
+    consent,
+    automation,
+    settings: { ...settings, senderId: settings.senderId || adminUserId },
+  });
   if (!contactCheck.allowed) {
-    await automation.update({ status: "blocked", metadata: { ...(automation.metadata || {}), blockReason: contactCheck.reason } });
+    const terminalBlock = [
+      "telefone_invalido",
+      "sem_consentimento",
+      "opt_out",
+      "limite_tentativas",
+    ].includes(contactCheck.reason);
+    await automation.update({
+      status: terminalBlock ? "blocked" : automation.status,
+      nextContactAt: terminalBlock ? automation.nextContactAt : new Date(Date.now() + 60 * 60 * 1000),
+      metadata: { ...(automation.metadata || {}), blockReason: contactCheck.reason },
+    });
     throw new Error(`Contato bloqueado: ${contactCheck.reason}`);
   }
 
@@ -667,11 +718,13 @@ export async function startInactiveConversation({ adminUserId, userId }) {
       metadata: { contactName: user.name, lastMessage: "" },
     },
   });
-  const body = renderTemplate(settings.initialTemplate, user);
-  const sent = await sendTextMessage({
-    companyId: adminUserId,
+  const body = `[template] ${settings.initialTemplateName}`;
+  const sent = await sendTemplateMessage({
+    companyId: settings.senderId || adminUserId,
     to: contactCheck.phone,
-    body,
+    templateName: settings.initialTemplateName,
+    language: "pt_BR",
+    components: [{ type: "body", parameters: [{ type: "text", text: String(user.name || "tudo bem") }] }],
     conversationId: conversation.id,
   });
   await Promise.all([
@@ -737,6 +790,7 @@ export async function updateConversationAction({ id, action, adminUserId, payloa
 
 export async function getConfigSummary() {
   const settings = await getAdminWhatsappIaSettings();
+  const senderId = await getWhatsappIaSenderId(settings);
   return {
     settings,
     env: {
@@ -746,6 +800,9 @@ export async function getConfigSummary() {
       whatsappVerifyToken: Boolean(process.env.WHATSAPP_VERIFY_TOKEN),
       whatsappAppSecret: Boolean(process.env.WHATSAPP_APP_SECRET || process.env.META_APP_SECRET),
       openaiApiKey: Boolean(process.env.OPENAI_API_KEY),
+      reactivationTemplate: Boolean(settings.initialTemplateName),
+      senderConfigured: Boolean(senderId),
+      cronEnabled: process.env.WHATSAPP_IA_CRON_ENABLED === "true",
     },
     prompt: DEFAULT_AI_PROMPT,
   };

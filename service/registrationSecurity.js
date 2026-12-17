@@ -46,9 +46,13 @@ export async function auditRegistration(req, eventType, data = {}) {
 
 export async function verifyCaptcha(token, ip) {
   const secret = String(process.env.TURNSTILE_SECRET_KEY || "").trim();
-  // Turnstile is an optional extra layer. IP/device limits and two-step contact
-  // verification continue protecting registration when it is not configured.
-  if (!secret) return true;
+  if (!secret) {
+    if (process.env.NODE_ENV === "production") {
+      console.error("Cadastro bloqueado: TURNSTILE_SECRET_KEY não configurada em produção.");
+      return false;
+    }
+    return true;
+  }
   if (!token) return false;
   try {
     const body = new URLSearchParams({ secret, response: token, remoteip: ip });
@@ -64,12 +68,18 @@ export async function verifyCaptcha(token, ip) {
 
 export async function enforceRegistrationLimits(req) {
   const { ip } = resolveRegistrationContext(req);
+  const deviceFingerprint = String(req.headers["x-device-fingerprint"] || req.body?.deviceFingerprint || "").trim().slice(0, 128);
   if (await RegistrationIpBlock.findOne({ where: { ip } })) return { allowed: false, reason: "Este endereço de rede está bloqueado." };
-  // Shared mobile/Wi-Fi networks and similar iPhones must not block real customers.
   const since = new Date(Date.now() - 60 * 60 * 1000);
   const ipCount = await RegistrationSecurityEvent.count({ where: { ip, eventType: "registration_created", createdAt: { [Op.gte]: since } } });
-  const emergencyIpLimit = Math.max(100, Number(process.env.REGISTRATION_LIMIT_PER_IP) || 0);
-  if (ipCount >= emergencyIpLimit) return { allowed: false, reason: "Muitas tentativas foram detectadas nesta rede. Fale com o suporte do ViaPet para continuar." };
+  const ipLimit = Math.max(1, Number(process.env.REGISTRATION_LIMIT_PER_IP) || 3);
+  if (ipCount >= ipLimit) return { allowed: false, reason: "Muitas contas foram criadas nesta rede na última hora. Aguarde ou fale com o suporte do ViaPet." };
+  if (process.env.NODE_ENV === "production" && !deviceFingerprint) return { allowed: false, reason: "Não foi possível identificar este dispositivo. Atualize a página e tente novamente." };
+  if (deviceFingerprint) {
+    const deviceCount = await RegistrationSecurityEvent.count({ where: { deviceFingerprint, eventType: "registration_created", createdAt: { [Op.gte]: since } } });
+    const deviceLimit = Math.max(1, Number(process.env.REGISTRATION_LIMIT_PER_DEVICE) || 2);
+    if (deviceCount >= deviceLimit) return { allowed: false, reason: "Muitas contas foram criadas neste dispositivo na última hora. Aguarde ou fale com o suporte do ViaPet." };
+  }
   return { allowed: true };
 }
 

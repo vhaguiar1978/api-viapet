@@ -22,6 +22,7 @@
     "test:ai-permissions": "node --test scripts/test-ai-permission-service.js",
     "test:anthropic": "node --test scripts/test-anthropic-client.js",
     "test:whatsapp-ia": "node scripts/test-admin-whatsapp-ia-rules.js",
+    "test:commercial-ai": "node --test scripts/test-commercial-ai-copilot.js",
     "backfill:doghouse-addresses": "node backfill-doghouse-addresses.js",
     "settle:listed-old-package-debts": "node scripts/settle-listed-old-package-debts.js"
   },
@@ -34,6 +35,7 @@
     "baileys": "^7.0.0-rc.9",
     "bcrypt": "^5.1.1",
     "bcryptjs": "^2.4.3",
+    "compression": "^1.8.1",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",

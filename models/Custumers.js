@@ -79,6 +79,9 @@ const Custumers = sequelize.define(
     geocodedAt: DataTypes.DATE,
     geocodeStatus: { type: DataTypes.STRING, defaultValue: "pending" },
     logisticsRegionId: DataTypes.UUID,
+    logisticsZoneColor: DataTypes.STRING(16),
+    logisticsSectorCode: DataTypes.STRING(2),
+    logisticsDistanceKm: DataTypes.DECIMAL(8, 2),
     taxiDogNotifications: { type: DataTypes.JSON, defaultValue: {} },
   },
   {
